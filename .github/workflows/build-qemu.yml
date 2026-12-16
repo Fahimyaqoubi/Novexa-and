@@ -3,7 +3,7 @@ on: workflow_dispatch
 jobs:
   qemu:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -14,20 +14,18 @@ jobs:
           - { arch: i686,    abi: x86 }
     steps:
       - uses: actions/checkout@v4
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
-      - name: Get termux-packages
-        run: git clone --depth 1 https://github.com/termux/termux-packages
-      - name: Build QEMU
-        working-directory: termux-packages
-        run: ./scripts/run-docker.sh ./build-package.sh -a ${{ matrix.arch }} qemu-system-aarch64-headless qemu-utils
+      - name: Download Termux QEMU packages
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: python3 vm/scripts/fetch_termux_debs.py root
       - name: Collect libs
         run: |
+          sudo apt-get update
           sudo apt-get install -y patchelf binutils
-          mkdir root
-          for f in termux-packages/output/*.deb; do dpkg-deb -x "$f" root; done
-          python3 vm/scripts/collect_qemu.py root/data/data/com.termux/files/usr out/${{ matrix.abi }}
-          cp root/data/data/com.termux/files/usr/share/qemu/edk2-aarch64-code.fd out/firmware.fd || true
+          P=root/data/data/com.termux/files/usr
+          python3 vm/scripts/collect_qemu.py $P out/${{ matrix.abi }}
+          F=$(find $P -name 'edk2-aarch64-code.fd' | head -n1)
+          if [ -n "$F" ]; then cp "$F" out/firmware.fd; fi
       - uses: actions/upload-artifact@v4
         with:
           name: qemu-${{ matrix.abi }}
