@@ -1,0 +1,179 @@
+name: Novexa - Signed Release APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qemu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            abi: arm64-v8a
+          - arch: x86_64
+            abi: x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Termux QEMU
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python3 vm/scripts/fetch_termux_debs.py root
+
+      - name: Collect QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf binutils
+
+          P=root/data/data/com.termux/files/usr
+          mkdir -p out
+
+          python3 vm/scripts/collect_qemu.py "$P" out
+
+          F=$(find "$P" -name 'edk2-aarch64-code.fd' | head -n1)
+
+          if [ -n "$F" ]; then
+            cp "$F" out/firmware.fd
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-${{ matrix.abi }}
+          path: out/
+
+  apk:
+    needs: qemu
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qemu-*
+          path: tmp
+          merge-multiple: true
+
+      - name: Install QEMU files
+        run: |
+          mkdir -p app/src/main/jniLibs
+          mkdir -p app/src/main/assets
+
+          find tmp -name '*.so' -exec cp {} app/src/main/jniLibs/ \;
+
+          F=$(find tmp -name firmware.fd | head -n1)
+
+          if [ -n "$F" ]; then
+            cp "$F" app/src/main/assets/firmware.fd
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Generate a persistent signing key on first run.
+      - name: Prepare Release Signing
+        env:
+          SIGNING_KEYSTORE: ${{ secrets.SIGNING_KEYSTORE }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+
+          if [ -n "$SIGNING_KEYSTORE" ] && [ -n "$SIGNING_PASSWORD" ]; then
+            echo "$SIGNING_KEYSTORE" | base64 -d > release.jks
+            echo "Existing signing key restored."
+          else
+            STORE_PASS=$(openssl rand -hex 24)
+
+            keytool -genkeypair \
+              -keystore release.jks \
+              -storepass "$STORE_PASS" \
+              -keypass "$STORE_PASS" \
+              -alias novexa \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Novexa, OU=Android, O=Novexa, L=Berlin, ST=Berlin, C=DE"
+
+            KEY_B64=$(base64 -w 0 release.jks)
+
+            gh secret set SIGNING_KEYSTORE \
+              --body "$KEY_B64" \
+              --repo "$GITHUB_REPOSITORY"
+
+            gh secret set SIGNING_PASSWORD \
+              --body "$STORE_PASS" \
+              --repo "$GITHUB_REPOSITORY"
+
+            echo "New signing key generated and saved."
+          fi
+
+          echo "SIGNING_PASSWORD=$SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=novexa" >> "$GITHUB_ENV"
+
+      - name: Build Release
+        run: |
+          gradle assembleRelease --no-daemon
+
+      - name: Sign APK
+        run: |
+          set -e
+
+          APK=$(find app/build/outputs/apk/release \
+            -name '*.apk' \
+            ! -name '*unsigned*' | head -n1)
+
+          if [ -z "$APK" ]; then
+            APK=$(find app/build/outputs/apk/release \
+              -name '*unsigned*.apk' | head -n1)
+          fi
+
+          test -n "$APK"
+
+          BT="$ANDROID_HOME/build-tools"
+
+          ZIPALIGN=$(find "$BT" -name zipalign | sort -V | tail -n1)
+          APKSIGNER=$(find "$BT" -name apksigner | sort -V | tail -n1)
+
+          "$ZIPALIGN" -f 4 "$APK" aligned.apk
+
+          "$APKSIGNER" sign \
+            --ks release.jks \
+            --ks-key-alias novexa \
+            --ks-pass env:SIGNING_PASSWORD \
+            --key-pass env:SIGNING_PASSWORD \
+            --out NovexaKali-Release.apk \
+            aligned.apk
+
+          "$APKSIGNER" verify --verbose --print-certs \
+            NovexaKali-Release.apk
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f release.jks aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NovexaKali-Release
+          path: NovexaKali-Release.apk
+          if-no-files-found: error
+          retention-days: 30
