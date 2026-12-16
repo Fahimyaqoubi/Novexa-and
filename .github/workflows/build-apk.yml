@@ -1,4 +1,4 @@
-name: Novexa - Signed Release APK
+name: Novexa - Build Signed Release APK
 
 on:
   workflow_dispatch:
@@ -8,9 +8,9 @@ permissions:
 
 jobs:
   qemu:
+    name: QEMU - ${{ matrix.abi }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
     strategy:
       fail-fast: false
       matrix:
@@ -21,140 +21,187 @@ jobs:
             abi: x86_64
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Download Termux QEMU
+      - name: Download Termux QEMU packages
         env:
           ARCH: ${{ matrix.arch }}
-        run: |
-          python3 vm/scripts/fetch_termux_debs.py root
+        run: python3 vm/scripts/fetch_termux_debs.py root
 
-      - name: Collect QEMU
+      - name: Install collection dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y patchelf binutils
 
-          P=root/data/data/com.termux/files/usr
-          mkdir -p out
-
-          python3 vm/scripts/collect_qemu.py "$P" out
-
-          F=$(find "$P" -name 'edk2-aarch64-code.fd' | head -n1)
-
+      - name: Collect QEMU libraries
+        run: |
+          set -euo pipefail
+          P="root/data/data/com.termux/files/usr"
+          mkdir -p "out/${{ matrix.abi }}"
+          python3 vm/scripts/collect_qemu.py "$P" "out/${{ matrix.abi }}"
+          F="$(find "$P" -name 'edk2-aarch64-code.fd' -print -quit)"
           if [ -n "$F" ]; then
-            cp "$F" out/firmware.fd
+            cp "$F" "out/${{ matrix.abi }}/firmware.fd"
           fi
+          echo "Collected files:"
+          find "out/${{ matrix.abi }}" -type f
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload QEMU artifact
+        uses: actions/upload-artifact@v4
         with:
           name: qemu-${{ matrix.abi }}
-          path: out/
+          path: out/${{ matrix.abi }}/
+          if-no-files-found: error
+          retention-days: 2
 
   apk:
+    name: Build and sign Android APK
     needs: qemu
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Download QEMU artifacts
+        uses: actions/download-artifact@v4
         with:
           pattern: qemu-*
           path: tmp
-          merge-multiple: true
+          merge-multiple: false
 
-      - name: Install QEMU files
+      - name: Install QEMU into Android project
         run: |
-          mkdir -p app/src/main/jniLibs
-          mkdir -p app/src/main/assets
-
-          find tmp -name '*.so' -exec cp {} app/src/main/jniLibs/ \;
-
-          F=$(find tmp -name firmware.fd | head -n1)
-
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs app/src/main/assets
+          for ABI in arm64-v8a x86_64; do
+            SRC="tmp/qemu-${ABI}"
+            DEST="app/src/main/jniLibs/${ABI}"
+            test -d "$SRC" || { echo "Missing QEMU ABI: $ABI"; exit 1; }
+            mkdir -p "$DEST"
+            find "$SRC" -type f -name '*.so' -exec cp -t "$DEST" {} +
+          done
+          F="$(find tmp -name firmware.fd -print -quit)"
           if [ -n "$F" ]; then
             cp "$F" app/src/main/assets/firmware.fd
           fi
+          echo "Installed native libraries:"
+          find app/src/main/jniLibs -type f
 
-      - uses: actions/setup-java@v4
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      # Generate a persistent signing key on first run.
-      - name: Prepare Release Signing
+      # First run: creates a release key and saves it as repository Actions secrets.
+      # Later runs: restores and reuses that same key.
+      - name: Create or restore release signing key
+        id: signing
         env:
           SIGNING_KEYSTORE: ${{ secrets.SIGNING_KEYSTORE }}
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
-          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_TOKEN: ${{ secrets.BOOTSTRAP_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          set -e
+          set -euo pipefail
 
-          if [ -n "$SIGNING_KEYSTORE" ] && [ -n "$SIGNING_PASSWORD" ]; then
-            echo "$SIGNING_KEYSTORE" | base64 -d > release.jks
-            echo "Existing signing key restored."
-          else
-            STORE_PASS=$(openssl rand -hex 24)
+          if [ -n "${SIGNING_KEYSTORE:-}" ] && [ -n "${SIGNING_PASSWORD:-}" ]; then
+            printf '%s' "$SIGNING_KEYSTORE" | base64 --decode > release.jks
+            echo "key_created=false" >> "$GITHUB_OUTPUT"
+            echo "Restored existing release key."
+          elif [ -z "${SIGNING_KEYSTORE:-}" ] && [ -z "${SIGNING_PASSWORD:-}" ]; then
+            if [ -z "${BOOTSTRAP_TOKEN:-}" ]; then
+              echo "BOOTSTRAP_TOKEN is required for the first run."
+              exit 1
+            fi
 
-            keytool -genkeypair \
+            STORE_PASS="$(openssl rand -hex 32)"
+            keytool -genkeypair -v \
               -keystore release.jks \
               -storepass "$STORE_PASS" \
               -keypass "$STORE_PASS" \
               -alias novexa \
               -keyalg RSA \
-              -keysize 2048 \
+              -keysize 3072 \
               -validity 10000 \
-              -dname "CN=Novexa, OU=Android, O=Novexa, L=Berlin, ST=Berlin, C=DE"
+              -dname "CN=Novexa, OU=Android, O=Novexa, C=DE"
 
-            KEY_B64=$(base64 -w 0 release.jks)
+            KEY_B64="$(base64 -w 0 release.jks)"
+            GH_TOKEN="$BOOTSTRAP_TOKEN" gh secret set SIGNING_KEYSTORE \
+              --repo "$GH_REPO" --body "$KEY_B64"
+            GH_TOKEN="$BOOTSTRAP_TOKEN" gh secret set SIGNING_PASSWORD \
+              --repo "$GH_REPO" --body "$STORE_PASS"
 
-            gh secret set SIGNING_KEYSTORE \
-              --body "$KEY_B64" \
-              --repo "$GITHUB_REPOSITORY"
-
-            gh secret set SIGNING_PASSWORD \
-              --body "$STORE_PASS" \
-              --repo "$GITHUB_REPOSITORY"
-
-            echo "New signing key generated and saved."
+            echo "::add-mask::$STORE_PASS"
+            echo "SIGNING_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+            echo "key_created=true" >> "$GITHUB_OUTPUT"
+            echo "Created and saved the first release key."
+          else
+            echo "Signing secrets are incomplete. Check SIGNING_KEYSTORE and SIGNING_PASSWORD."
+            exit 1
           fi
 
-          echo "SIGNING_PASSWORD=$SIGNING_PASSWORD" >> "$GITHUB_ENV"
-          echo "KEY_ALIAS=novexa" >> "$GITHUB_ENV"
+          if [ -n "${SIGNING_PASSWORD:-}" ]; then
+            echo "::add-mask::$SIGNING_PASSWORD"
+            echo "SIGNING_PASSWORD=$SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          fi
 
-      - name: Build Release
+      # Sends the private keystore to the configured private Telegram chat only on first creation.
+      - name: Send newly created keystore to Telegram
+        if: steps.signing.outputs.key_created == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          set -euo pipefail
+          test -n "${TELEGRAM_BOT_TOKEN:-}" || { echo "Missing TELEGRAM_BOT_TOKEN secret"; exit 1; }
+          test -n "${TELEGRAM_CHAT_ID:-}" || { echo "Missing TELEGRAM_CHAT_ID secret"; exit 1; }
+          curl --fail --silent --show-error \
+            -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" \
+            -F "document=@release.jks" \
+            -F "caption=Novexa release signing keystore. Store securely; never share it."
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
           gradle assembleRelease --no-daemon
 
-      - name: Sign APK
+      - name: Locate release APK
         run: |
-          set -e
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk/release -type f -name '*.apk' -print -quit)"
+          test -n "$APK" || { echo "Release APK not found"; exit 1; }
+          cp "$APK" unsigned.apk
 
-          APK=$(find app/build/outputs/apk/release \
-            -name '*.apk' \
-            ! -name '*unsigned*' | head -n1)
+      - name: Align APK
+        run: |
+          set -euo pipefail
+          ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign -print | sort -V | tail -n 1)"
+          test -n "$ZIPALIGN"
+          "$ZIPALIGN" -f 4 unsigned.apk aligned.apk
 
-          if [ -z "$APK" ]; then
-            APK=$(find app/build/outputs/apk/release \
-              -name '*unsigned*.apk' | head -n1)
-          fi
-
-          test -n "$APK"
-
-          BT="$ANDROID_HOME/build-tools"
-
-          ZIPALIGN=$(find "$BT" -name zipalign | sort -V | tail -n1)
-          APKSIGNER=$(find "$BT" -name apksigner | sort -V | tail -n1)
-
-          "$ZIPALIGN" -f 4 "$APK" aligned.apk
-
+      - name: Sign release APK
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -print | sort -V | tail -n 1)"
+          test -n "$APKSIGNER"
           "$APKSIGNER" sign \
             --ks release.jks \
             --ks-key-alias novexa \
@@ -163,15 +210,21 @@ jobs:
             --out NovexaKali-Release.apk \
             aligned.apk
 
-          "$APKSIGNER" verify --verbose --print-certs \
-            NovexaKali-Release.apk
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -print | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose --print-certs NovexaKali-Release.apk
+          sha256sum NovexaKali-Release.apk
+          ls -lh NovexaKali-Release.apk
 
-      - name: Cleanup
+      - name: Clean up signing material
         if: always()
         run: |
-          rm -f release.jks aligned.apk
+          rm -f release.jks unsigned.apk aligned.apk
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload signed release APK
+        uses: actions/upload-artifact@v4
         with:
           name: NovexaKali-Release
           path: NovexaKali-Release.apk
