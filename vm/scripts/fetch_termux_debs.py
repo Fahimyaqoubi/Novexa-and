@@ -2,21 +2,32 @@ import gzip, lzma, os, re, subprocess, sys, urllib.request
 
 arch = os.environ["ARCH"]
 out = sys.argv[1]
-base = "https://packages-cf.termux.dev/apt/termux-main"
+bases = [
+    "https://packages-cf.termux.dev/apt/termux-main",
+    "https://packages.termux.dev/apt/termux-main",
+    "https://plug-mirror.rcac.purdue.edu/termux/apt/termux-main",
+]
 want = ["qemu-system-aarch64-headless", "qemu-utils"]
 
 def get(u):
-    return urllib.request.urlopen(u, timeout=180).read()
+    req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+    return urllib.request.urlopen(req, timeout=180).read()
 
 data = None
-for name, fn in (("Packages.xz", lzma.decompress), ("Packages.gz", gzip.decompress), ("Packages", lambda b: b)):
-    try:
-        data = fn(get(f"{base}/dists/stable/main/binary-{arch}/{name}")).decode()
+base = None
+for b in bases:
+    for name, fn in (("Packages.xz", lzma.decompress), ("Packages.gz", gzip.decompress), ("Packages", lambda x: x)):
+        try:
+            data = fn(get(f"{b}/dists/stable/main/binary-{arch}/{name}")).decode()
+            base = b
+            break
+        except Exception as e:
+            print("failed", b, name, e)
+    if data is not None:
         break
-    except Exception as e:
-        print("failed", name, e)
 if data is None:
     sys.exit("cannot download the Termux package index")
+print("using", base)
 
 pk, prov = {}, {}
 for block in data.split("\n\n"):
